@@ -2,7 +2,7 @@
   "$schema": "https://cmn.dev/schemas/v1/spore-core.json",
   "id": "agent-first-slug",
   "name": "Agent-First Slug",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "domain": "agentfirstkit.com",
   "key": "ed25519.BwbSzqdDYyMN1pPW5snRk3afrJAovHn8aueMvDpfNKVw",
   "synopsis": "Rust slug generation with explicit caller configuration for path and URL path segments.",
@@ -15,8 +15,9 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Raise the minimum supported Rust version to 1.100.",
-    "Update the CLI dependency on Agent-First Data to 0.38.1 and refresh the dependency lockfile."
+    "Build the CLI on agent-first-data 0.39.1",
+    "Run the CLI through CliMain",
+    "Take the skill verbs from afdata"
   ],
   "bonds": [],
   "tree": {

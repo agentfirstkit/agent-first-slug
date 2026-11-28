@@ -1,18 +1,18 @@
 use std::process::ExitCode;
 
 use agent_first_data::skill::{
-    self, SkillAction, SkillAgentSelection, SkillAsset, SkillOptions, SkillScope, SkillSpec,
+    SKILL_CLI_ACTIONS, SkillAsset, SkillCliRequest, SkillSpec, skill_cli_commands,
 };
 use agent_first_data::{
-    ArgSpec, BuiltCliSpec, CliEmitter, CliSpec, CliSpecError, CliValue, Combination, CommandSpec,
-    OutputFormat, OutputPlan, OutputSpec, OutputTo, ResolvedInvocation, build_afdata_cli,
-    cli_error_event,
+    ArgSpec, BuiltCliSpec, CliHandler, CliMain, CliSpec, CliSpecError, CliStop, Combination,
+    CommandSpec, OutputSpec, ProcessEmitter, ResolvedInvocation, build_afdata_cli,
+    cli_invocation_invalid_event, json_error,
 };
 use agent_first_slug::{
-    AllowedCharacterSet, DotHandlingPolicy, EmptyOutputPolicy, SlugConfig, SlugError, SlugResult,
+    AllowedCharacterSet, DotHandlingPolicy, EmptyOutputPolicy, SlugConfig, SlugError,
     SlugValidationPolicy, TransliterationPolicy, slugify, validate_slug,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 const SKILL_SPEC: SkillSpec = SkillSpec {
     name: "agent-first-slug",
@@ -27,12 +27,6 @@ const SKILL_SPEC: SkillSpec = SkillSpec {
     }],
 };
 
-/// The named agents, and the fan-out value that is not one of them. The two
-/// shapes of every skill verb partition `--agent` between them, so both the
-/// enum and that partition are built from this one list.
-const AGENTS: [&str; 4] = ["codex", "claude-code", "opencode", "hermes"];
-const EVERY_AGENT: &str = "all";
-
 fn output() -> OutputSpec {
     OutputSpec::protocol_finite(
         ["json", "yaml", "plain"],
@@ -45,32 +39,16 @@ fn output() -> OutputSpec {
 /// The whole CLI: one registry that is the single source for argv parsing,
 /// typed values, legal argument combinations, help, and `docs/cli.md`.
 fn cli_spec() -> Result<BuiltCliSpec, CliSpecError> {
-    let mut spec =
-        CliSpec::new("afslug", env!("CARGO_PKG_VERSION"))
-            .about("Generate and validate slugs with explicit agent-first-slug rules.")
-            .display_name(env!("DISPLAY_NAME"))
-            .lifecycle_output(output())
-            .command(CommandSpec::root())
-            .command(slugify_command())
-            .command(validate_command())
-            .command(CommandSpec::new(["skill"]).about(
-                "Manage Agent-First Slug skills for Codex, Claude Code, opencode, and Hermes.",
-            ))
-            .command(skill_command(
-                "status",
-                "Show whether the Agent-First Slug skill is installed, valid, and up to date.",
-                false,
-            ))
-            .command(skill_command(
-                "install",
-                "Install the Agent-First Slug skill.",
-                true,
-            ))
-            .command(skill_command(
-                "uninstall",
-                "Remove an afslug-managed Agent-First Slug skill.",
-                true,
-            ));
+    let mut spec = CliSpec::new("afslug", env!("CARGO_PKG_VERSION"))
+        .about("Generate and validate slugs with explicit agent-first-slug rules.")
+        .display_name(env!("DISPLAY_NAME"))
+        .lifecycle_output(output())
+        .command(CommandSpec::root())
+        .command(slugify_command())
+        .command(validate_command());
+    for command in skill_cli_commands(&SKILL_SPEC, &output()) {
+        spec = spec.command(command);
+    }
     // Absent from a source tarball with no reachable .git, and the version
     // payload omits it rather than reporting the literal "unknown".
     if let Some(build) = Some(env!("GIT_SHA")).filter(|sha| *sha != "unknown") {
@@ -105,6 +83,8 @@ fn slugify_command() -> CommandSpec {
         )
         .arg(
             ArgSpec::option_i64("--max-chars", "N")
+                // The largest count every supported target's `usize` holds.
+                .range(0, i64::from(u32::MAX))
                 .about("Cap the slug to at most N Unicode characters"),
         )
         .arg(
@@ -188,319 +168,111 @@ fn validate_command() -> CommandSpec {
         )
 }
 
-/// One skill verb, as two shapes.
-///
-/// `--skills-dir` names a single directory, so it is meaningless when the verb
-/// fans out across every agent. Registering that as two shapes rather than one
-/// shape plus a runtime check means the illegal mix is rejected by the parser,
-/// and both legal mixes are visible in one `--help`.
-fn skill_command(verb: &str, about: &str, force: bool) -> CommandSpec {
-    let mut command = CommandSpec::new(["skill", verb])
-        .about(about)
-        .arg(
-            ArgSpec::option_enum("--agent", std::iter::once(EVERY_AGENT).chain(AGENTS))
-                .value_name("AGENT")
-                .default(EVERY_AGENT)
-                .about("Agent to manage"),
-        )
-        .arg(
-            ArgSpec::option_enum("--scope", ["personal", "workspace"])
-                .value_name("SCOPE")
-                .default("personal")
-                .about("Skill scope"),
-        )
-        .arg(ArgSpec::option("--skills-dir", "DIR").about("Directory that contains skill folders"));
-
-    let mut every: Vec<&str> = vec!["scope"];
-    let mut named: Vec<&str> = vec!["scope", "skills_dir"];
-    if force {
-        command =
-            command.arg(ArgSpec::flag("--force").about(
-                "Overwrite or remove an unmanaged Agent-First Slug skill at the target path",
-            ));
-        every.push("force");
-        named.push("force");
-    }
-
-    command
-        .combination(
-            Combination::new(format!("skill-{verb}-every-agent"))
-                .action(format!("skill_{verb}"))
-                .about("Target every agent that supports the scope")
-                .fixed("agent", EVERY_AGENT)
-                .optional(every)
-                .output(output()),
-        )
-        .combination(
-            Combination::new(format!("skill-{verb}-one-agent"))
-                .action(format!("skill_{verb}"))
-                .about("Target one named agent; only this shape accepts --skills-dir")
-                .fixed_one_of("agent", AGENTS)
-                .optional(named)
-                .output(output()),
-        )
+/// What a resolved invocation asks for, projected before any output sink opens.
+enum Command {
+    Slugify {
+        input: String,
+        config: SlugConfig,
+    },
+    Validate {
+        value: String,
+        policy: SlugValidationPolicy,
+    },
+    Skill(SkillCliRequest),
 }
 
 fn main() -> ExitCode {
-    let cli = match cli_spec() {
-        Ok(cli) => cli,
-        Err(error) => return emit_startup_error("cli_spec_invalid", &error.to_string()),
-    };
-    let app = match cli.bind_actions([
-        (
-            "slugify",
-            run_slugify as fn(&ResolvedInvocation) -> ExitCode,
-        ),
-        ("validate", run_validate),
-        ("skill_status", run_skill_status),
-        ("skill_install", run_skill_install),
-        ("skill_uninstall", run_skill_uninstall),
-    ]) {
-        Ok(app) => app,
-        Err(error) => return emit_startup_error("cli_actions_invalid", &error.to_string()),
-    };
-
-    let outcome = match app.resolve_from(std::env::args_os()) {
-        Ok(outcome) => outcome,
-        // Rejected before anything ran: the error names its own rule in
-        // `error.code`, and always lands on the diagnostic stream.
-        Err(error) => {
-            return emit_event(
-                cli_error_event(&error),
-                OutputFormat::Json,
-                OutputTo::Stderr,
-                error.exit_code(),
-            );
-        }
-    };
-
-    match outcome.into_run() {
-        Ok(invocation) => invocation.run(),
-        Err(exit) => exit,
-    }
+    CliMain::new(cli_spec(), |_| {
+        [
+            ("slugify", project_slugify as CliHandler<Command>),
+            ("validate", project_validate),
+        ]
+        .into_iter()
+        .chain(SKILL_CLI_ACTIONS.map(|action| (action, project_skill as CliHandler<Command>)))
+    })
+    .run(std::env::args_os(), |command, _invocation, emitter| {
+        Ok(match command {
+            Command::Slugify { input, config } => match slugify(&input, &config) {
+                Ok(result) => emitter.finish_result(json!({
+                    "code": "slugify",
+                    "slug": result.slug,
+                    "changed_from_input": result.changed_from_input,
+                })),
+                Err(error) => finish_slug_error(emitter, &error)?,
+            },
+            Command::Validate { value, policy } => match validate_slug(&value, policy) {
+                Ok(()) => emitter
+                    .finish_result(json!({ "code": "validate", "value": value, "valid": true })),
+                Err(error) => finish_slug_error(emitter, &error)?,
+            },
+            Command::Skill(request) => request.run(&SKILL_SPEC, emitter),
+        })
+    })
 }
 
-fn plan_output(plan: &OutputPlan) -> (OutputFormat, OutputTo) {
-    let format = plan.output_format().unwrap_or(OutputFormat::Json);
-    let output_to = plan.output_to().unwrap_or(OutputTo::Split);
-    (format, output_to)
-}
-
-/// A value the matched shape declares as required or fixed.
-///
-/// Reading it cannot fail: the shape that matched supplies every id it
-/// declares. Asking for an id it does not declare is a defect in this file, not
-/// a value the caller omitted.
-fn invocation_string(invocation: &ResolvedInvocation, id: &str) -> String {
-    invocation
-        .required(id)
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn invocation_optional_string(invocation: &ResolvedInvocation, id: &str) -> Option<String> {
-    invocation
-        .optional(id)
-        .and_then(CliValue::as_str)
-        .map(str::to_string)
-}
-
-fn invocation_flag(invocation: &ResolvedInvocation, id: &str) -> bool {
-    invocation
-        .optional(id)
-        .and_then(CliValue::as_bool)
-        .unwrap_or(false)
-}
-
-fn run_slugify(invocation: &ResolvedInvocation) -> ExitCode {
-    let (format, output_to) = plan_output(invocation.output_plan());
-
+fn project_slugify(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
     // The registry has no single-character type, so this is the one argument
-    // whose shape the parser cannot decide. It reports the same classification
-    // the parser would — an invalid argument value, rejected before anything
-    // ran — rather than inventing a second spelling for the same failure.
-    let raw_delimiter = invocation_optional_string(invocation, "delimiter").unwrap_or_default();
-    let mut characters = raw_delimiter.chars();
+    // whose shape the parser cannot decide. It is refused here, before any
+    // output sink opens, with the parser's own classification.
+    let mut characters = invocation.text("delimiter")?.chars();
     let (Some(delimiter), None) = (characters.next(), characters.next()) else {
-        return emit_error_with_hint(
-            "cli_invalid_argument_value",
+        return Err(CliStop::invalid_argument(
             "--delimiter must be exactly one character",
             "pass a single character, for example --delimiter -",
-            OutputFormat::Json,
-            OutputTo::Stderr,
-            2,
-        );
+        ));
     };
-
-    let max_slug_chars = match invocation.optional("max_chars").and_then(CliValue::as_i64) {
-        None => None,
-        Some(value) if value >= 0 => match usize::try_from(value) {
-            Ok(value) => Some(value),
-            Err(_) => {
-                return emit_error_with_hint(
-                    "cli_invalid_argument_value",
-                    "--max-chars exceeds this platform's supported count",
-                    "pass a count no larger than the platform's pointer-sized unsigned integer",
-                    OutputFormat::Json,
-                    OutputTo::Stderr,
-                    2,
-                );
-            }
-        },
-        Some(_) => {
-            return emit_error_with_hint(
-                "cli_invalid_argument_value",
-                "--max-chars must not be negative",
-                "pass zero or a positive count",
-                OutputFormat::Json,
-                OutputTo::Stderr,
-                2,
-            );
+    let empty_output_policy = match invocation.combination_id() {
+        "slugify-fallback" => {
+            EmptyOutputPolicy::UseFallbackSlug(invocation.text("fallback")?.to_string())
         }
+        "slugify-fallback-verbatim" => EmptyOutputPolicy::UseVerbatimFallbackSlug(
+            invocation.text("fallback_verbatim")?.to_string(),
+        ),
+        _ => EmptyOutputPolicy::KeepEmptySlug,
     };
-
     let config = SlugConfig {
         replacement_delimiter: delimiter,
-        lowercase_enabled: !invocation_flag(invocation, "no_lowercase"),
-        max_slug_chars,
-        allowed_character_set: charset_of(invocation),
-        dot_handling_policy: dots_of(invocation),
-        transliteration_policy: TransliterationPolicy::None,
-        validation_policy: policy_of(invocation, "validation"),
-        empty_output_policy: if let Some(fallback) =
-            invocation_optional_string(invocation, "fallback")
-        {
-            EmptyOutputPolicy::UseFallbackSlug(fallback)
-        } else if let Some(fallback) = invocation_optional_string(invocation, "fallback_verbatim") {
-            EmptyOutputPolicy::UseVerbatimFallbackSlug(fallback)
-        } else {
-            EmptyOutputPolicy::KeepEmptySlug
-        },
-    };
-
-    match slugify(&invocation_string(invocation, "input"), &config) {
-        Ok(result) => emit_slug_result(&result, format, output_to),
-        Err(error) => emit_slug_error(&error, format, output_to),
-    }
-}
-
-fn run_validate(invocation: &ResolvedInvocation) -> ExitCode {
-    let (format, output_to) = plan_output(invocation.output_plan());
-    let value = invocation_string(invocation, "value");
-    match validate_slug(&value, policy_of(invocation, "policy")) {
-        Ok(()) => emit_result(
-            json!({ "code": "validate", "value": value, "valid": true }),
-            format,
-            output_to,
-        ),
-        Err(error) => emit_slug_error(&error, format, output_to),
-    }
-}
-
-fn charset_of(invocation: &ResolvedInvocation) -> AllowedCharacterSet {
-    match invocation_optional_string(invocation, "charset").as_deref() {
-        Some("ascii-alphanumeric") => AllowedCharacterSet::AsciiAlphanumericCharacters,
-        Some("unicode-letters-digits") => AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
-        Some("unicode-letters-marks-digits") => {
-            AllowedCharacterSet::UnicodeLettersMarksAndDecimalDigits
-        }
-        _ => AllowedCharacterSet::UnicodeAlphanumericCharacters,
-    }
-}
-
-fn dots_of(invocation: &ResolvedInvocation) -> DotHandlingPolicy {
-    match invocation_optional_string(invocation, "dots").as_deref() {
-        Some("preserve") => DotHandlingPolicy::PreserveAllDots,
-        Some("preserve-between-digits") => DotHandlingPolicy::PreserveDotsBetweenDecimalDigits,
-        _ => DotHandlingPolicy::ReplaceAllDots,
-    }
-}
-
-fn policy_of(invocation: &ResolvedInvocation, id: &str) -> SlugValidationPolicy {
-    match invocation_optional_string(invocation, id).as_deref() {
-        Some("local-path") => SlugValidationPolicy::LocalPathSegment,
-        Some("url-path") => SlugValidationPolicy::UrlPathSegment,
-        _ => SlugValidationPolicy::None,
-    }
-}
-
-fn run_skill_status(invocation: &ResolvedInvocation) -> ExitCode {
-    run_skill(invocation, SkillAction::Status)
-}
-
-fn run_skill_install(invocation: &ResolvedInvocation) -> ExitCode {
-    run_skill(invocation, SkillAction::Install)
-}
-
-fn run_skill_uninstall(invocation: &ResolvedInvocation) -> ExitCode {
-    run_skill(invocation, SkillAction::Uninstall)
-}
-
-fn run_skill(invocation: &ResolvedInvocation, action: SkillAction) -> ExitCode {
-    let (format, output_to) = plan_output(invocation.output_plan());
-    let options = SkillOptions {
-        agent: match invocation_optional_string(invocation, "agent").as_deref() {
-            Some("codex") => SkillAgentSelection::Codex,
-            Some("claude-code") => SkillAgentSelection::ClaudeCode,
-            Some("opencode") => SkillAgentSelection::Opencode,
-            Some("hermes") => SkillAgentSelection::Hermes,
-            _ => SkillAgentSelection::All,
-        },
-        scope: match invocation_optional_string(invocation, "scope").as_deref() {
-            Some("workspace") => SkillScope::Workspace,
-            _ => SkillScope::Personal,
-        },
-        skills_dir: invocation_optional_string(invocation, "skills_dir"),
-        force: invocation_flag(invocation, "force"),
-    };
-
-    match skill::run_skill_admin(&SKILL_SPEC, action, &options) {
-        Ok(report) => match serde_json::to_value(&report) {
-            Ok(value) => emit_result(value, format, output_to),
-            Err(error) => emit_error(
-                "serialization_failed",
-                &format!("failed to serialize skill report: {error}"),
-                format,
-                output_to,
-                1,
-            ),
-        },
-        Err(err) => {
-            let event = agent_first_data::json_error("skill_error", &err.message)
-                .hint_if_some(err.hint.as_deref())
-                .field(
-                    "partial_report",
-                    err.partial_report
-                        .and_then(|report| serde_json::to_value(report).ok())
-                        .unwrap_or(Value::Null),
-                )
-                .build();
-            match event {
-                Ok(event) => emit_event(event, format, output_to, 1),
-                Err(_) => ExitCode::from(4),
+        lowercase_enabled: !invocation.flag("no_lowercase")?,
+        max_slug_chars: invocation.optional_integer::<usize>("max_chars")?,
+        allowed_character_set: match invocation.text("charset")? {
+            "ascii-alphanumeric" => AllowedCharacterSet::AsciiAlphanumericCharacters,
+            "unicode-letters-digits" => AllowedCharacterSet::UnicodeLettersAndDecimalDigits,
+            "unicode-letters-marks-digits" => {
+                AllowedCharacterSet::UnicodeLettersMarksAndDecimalDigits
             }
-        }
-    }
+            _ => AllowedCharacterSet::UnicodeAlphanumericCharacters,
+        },
+        dot_handling_policy: match invocation.text("dots")? {
+            "preserve" => DotHandlingPolicy::PreserveAllDots,
+            "preserve-between-digits" => DotHandlingPolicy::PreserveDotsBetweenDecimalDigits,
+            _ => DotHandlingPolicy::ReplaceAllDots,
+        },
+        transliteration_policy: TransliterationPolicy::None,
+        validation_policy: policy_of(invocation.text("validation")?),
+        empty_output_policy,
+    };
+    Ok(Command::Slugify {
+        input: invocation.text("input")?.to_string(),
+        config,
+    })
 }
 
-fn emit_slug_result(result: &SlugResult, format: OutputFormat, output_to: OutputTo) -> ExitCode {
-    emit_result(
-        json!({
-            "code": "slugify",
-            "slug": result.slug,
-            "changed_from_input": result.changed_from_input,
-        }),
-        format,
-        output_to,
-    )
+fn project_validate(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    Ok(Command::Validate {
+        value: invocation.text("value")?.to_string(),
+        policy: policy_of(invocation.text("policy")?),
+    })
 }
 
-fn emit_result(value: Value, format: OutputFormat, output_to: OutputTo) -> ExitCode {
-    let mut emitter = CliEmitter::from_output_to(output_to, format).with_strict_protocol();
-    match emitter.emit_result(value) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::from(4),
+fn project_skill(invocation: &ResolvedInvocation) -> Result<Command, CliStop> {
+    SkillCliRequest::from_invocation(invocation).map(Command::Skill)
+}
+
+fn policy_of(name: &str) -> SlugValidationPolicy {
+    match name {
+        "local-path" => SlugValidationPolicy::LocalPathSegment,
+        "url-path" => SlugValidationPolicy::UrlPathSegment,
+        _ => SlugValidationPolicy::None,
     }
 }
 
@@ -516,13 +288,16 @@ fn emit_result(value: Value, format: OutputFormat, output_to: OutputTo) -> ExitC
 /// failed instead of parsing the message. A configuration the flags spelled
 /// out wrongly exits 2 like any other invalid argument value; a value that
 /// fails validation exits 1.
-fn emit_slug_error(error: &SlugError, format: OutputFormat, output_to: OutputTo) -> ExitCode {
-    let message = error.to_string();
+fn finish_slug_error(emitter: &mut ProcessEmitter, error: &SlugError) -> Result<u8, CliStop> {
     let (code, exit_code, hint) = slug_error_contract(error);
-    match hint {
-        Some(hint) => emit_error_with_hint(code, &message, hint, format, output_to, exit_code),
-        None => emit_error(code, &message, format, output_to, exit_code),
+    let mut builder = json_error(code, &error.to_string());
+    if let Some(hint) = hint {
+        builder = builder.hint(hint);
     }
+    let event = builder
+        .build()
+        .map_err(|build| CliStop::new(cli_invocation_invalid_event(&build.to_string()), 1))?;
+    Ok(emitter.finish(event, exit_code))
 }
 
 fn slug_error_contract(error: &SlugError) -> (&'static str, u8, Option<&'static str>) {
@@ -560,56 +335,6 @@ fn slug_error_contract(error: &SlugError) -> (&'static str, u8, Option<&'static 
             ("url_path_segment_reserved_character", 1, None)
         }
     }
-}
-
-fn emit_error(
-    code: &str,
-    message: &str,
-    format: OutputFormat,
-    output_to: OutputTo,
-    exit_code: u8,
-) -> ExitCode {
-    let mut emitter = CliEmitter::from_output_to(output_to, format).with_strict_protocol();
-    match emitter.emit_error(code, message) {
-        Ok(()) => ExitCode::from(exit_code),
-        Err(_) => ExitCode::from(4),
-    }
-}
-
-fn emit_error_with_hint(
-    code: &str,
-    message: &str,
-    hint: &str,
-    format: OutputFormat,
-    output_to: OutputTo,
-    exit_code: u8,
-) -> ExitCode {
-    match agent_first_data::json_error(code, message)
-        .hint(hint)
-        .build()
-    {
-        Ok(event) => emit_event(event, format, output_to, exit_code),
-        Err(_) => ExitCode::from(4),
-    }
-}
-
-fn emit_event(
-    event: agent_first_data::Event,
-    format: OutputFormat,
-    output_to: OutputTo,
-    exit_code: u8,
-) -> ExitCode {
-    let mut emitter = CliEmitter::from_output_to(output_to, format).with_strict_protocol();
-    match emitter.emit(event) {
-        Ok(()) => ExitCode::from(exit_code),
-        Err(_) => ExitCode::from(4),
-    }
-}
-
-/// A registry that fails to build is a programming error in this binary, not a
-/// caller mistake, so it reports before any output contract has been resolved.
-fn emit_startup_error(code: &str, message: &str) -> ExitCode {
-    emit_error(code, message, OutputFormat::Json, OutputTo::Stderr, 1)
 }
 
 #[cfg(test)]

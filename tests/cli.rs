@@ -99,14 +99,19 @@ fn slugify_honors_config_flags() {
 }
 
 #[test]
-fn maximum_character_count_never_wraps_on_narrow_platforms() {
-    let value = i64::MAX.to_string();
-    let output = run(&["slugify", "hello", "--max-chars", &value]);
-    if usize::try_from(i64::MAX).is_ok() {
-        assert!(output.status.success());
-        assert_eq!(stdout_json(&output)["result"]["slug"], "hello");
-    } else {
-        assert_eq!(output.status.code(), Some(2));
+fn maximum_character_count_is_bounded_by_what_every_target_holds() {
+    let largest = u32::MAX.to_string();
+    let output = run(&["slugify", "hello", "--max-chars", &largest]);
+    assert!(output.status.success());
+    assert_eq!(stdout_json(&output)["result"]["slug"], "hello");
+
+    let zero = run(&["slugify", "hello", "--max-chars", "0"]);
+    assert!(zero.status.success());
+    assert_eq!(stdout_json(&zero)["result"]["slug"], "");
+
+    for beyond in [(u64::from(u32::MAX) + 1).to_string(), "-1".to_string()] {
+        let output = run(&["slugify", "hello", "--max-chars", &beyond]);
+        assert_eq!(output.status.code(), Some(2), "{beyond}");
         assert_eq!(
             stderr_json(&output)["error"]["code"],
             "cli_invalid_argument_value"
@@ -561,8 +566,8 @@ fn sibling_shapes_each_say_how_they_differ() {
             .unwrap_or_else(|| panic!("missing shape {id}: {help}"))
             .clone()
     };
-    let every = by_id("skill-install-every-agent");
-    let one = by_id("skill-install-one-agent");
+    let every = by_id("skill-install-all");
+    let one = by_id("skill-install-agent");
     assert_ne!(every["about"], one["about"]);
     // --skills-dir names a single directory, so it belongs only to the shape
     // that targets a single agent.
@@ -577,7 +582,7 @@ fn sibling_shapes_each_say_how_they_differ() {
         one["usage"]
             .as_str()
             .unwrap_or_default()
-            .contains("[--skills-dir <DIR>]"),
+            .contains("[--skills-dir <PATH>]"),
         "{one}"
     );
 }
@@ -733,4 +738,110 @@ fn lifecycle_raw_output_accepts_a_closed_reader() {
         .expect("run afslug");
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
+}
+
+#[cfg(unix)]
+mod output_failure {
+    use std::os::{
+        fd::OwnedFd,
+        unix::net::{UnixDatagram, UnixStream},
+    };
+
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Stream {
+        Stdout,
+        Stderr,
+    }
+
+    /// Run with one stream replaced by a descriptor that fails the way `kind` says.
+    fn run_with_broken(args: &[&str], stream: Stream, closed_reader: bool) -> Output {
+        let fd: OwnedFd = if closed_reader {
+            let (writer, reader) = UnixStream::pair().expect("pipe");
+            drop(reader);
+            writer.into()
+        } else {
+            // An unconnected datagram socket fails with a destination error.
+            UnixDatagram::unbound().expect("unconnected sink").into()
+        };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_afslug"));
+        command.args(args);
+        match stream {
+            Stream::Stdout => command.stdout(fd),
+            Stream::Stderr => command.stderr(fd),
+        };
+        command.output().expect("run afslug")
+    }
+
+    /// Every path that writes: result, domain error, help, version, docs.
+    fn paths() -> Vec<(&'static str, Vec<&'static str>, Stream)> {
+        vec![
+            ("result", vec!["slugify", "Hello"], Stream::Stdout),
+            (
+                "domain error",
+                vec!["validate", "a/b", "--output-to", "stderr"],
+                Stream::Stderr,
+            ),
+            ("help", vec!["slugify", "--help"], Stream::Stdout),
+            (
+                "plain help",
+                vec!["--help", "--output", "plain"],
+                Stream::Stdout,
+            ),
+            ("version", vec!["--version"], Stream::Stdout),
+            ("docs", vec!["--docs"], Stream::Stdout),
+        ]
+    }
+
+    #[test]
+    fn a_closed_reader_is_exit_zero_on_every_output_path() {
+        for (name, args, stream) in paths() {
+            let output = run_with_broken(&args, stream, true);
+            assert_eq!(output.status.code(), Some(0), "{name}");
+            if matches!(stream, Stream::Stdout) {
+                assert!(output.stderr.is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_write_error_is_exit_four_on_every_output_path() {
+        for (name, args, stream) in paths() {
+            let output = run_with_broken(&args, stream, false);
+            assert_eq!(output.status.code(), Some(4), "{name}");
+            if matches!(stream, Stream::Stdout) {
+                // The diagnostic follows the requested format.
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains("output_write_failed"), "{name}: {stderr}");
+                if !args.contains(&"plain") {
+                    let diagnostic: Value = serde_json::from_slice(&output.stderr)
+                        .unwrap_or_else(|_| panic!("{name}: stderr is not one JSON event"));
+                    assert_eq!(diagnostic["error"]["code"], "output_write_failed", "{name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn refused_values_exit_before_anything_is_written_to_stdout() {
+    for refused in [
+        ["--delimiter", "xx"],
+        ["--delimiter", ""],
+        ["--max-chars", "-1"],
+        ["--max-chars", "4294967296"],
+    ] {
+        let mut args = vec!["slugify", "hello"];
+        args.extend(refused);
+        args.extend(["--output", "yaml", "--output-to", "stdout"]);
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{refused:?}");
+        assert!(output.stdout.is_empty(), "{refused:?}");
+        assert_eq!(
+            stderr_json(&output)["error"]["code"],
+            "cli_invalid_argument_value",
+            "{refused:?}"
+        );
+    }
 }

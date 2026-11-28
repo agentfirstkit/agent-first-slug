@@ -25,85 +25,85 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 
 ## Commands
 
-- [`afslug skill install`](#afslug-skill-install) — Install the Agent-First Slug skill.
-- [`afslug skill status`](#afslug-skill-status) — Show whether the Agent-First Slug skill is installed, valid, and up to date.
-- [`afslug skill uninstall`](#afslug-skill-uninstall) — Remove an afslug-managed Agent-First Slug skill.
+- [`afslug skill install`](#afslug-skill-install) — Install the Agent-First Slug skill
+- [`afslug skill status`](#afslug-skill-status) — Report whether the Agent-First Slug skill is installed, valid, and current
+- [`afslug skill uninstall`](#afslug-skill-uninstall) — Remove the Agent-First Slug skill that afslug installed
 - [`afslug slugify`](#afslug-slugify) — Generate a slug from input text.
 - [`afslug validate`](#afslug-validate) — Validate an existing value as a path segment.
 
 ### `afslug skill install`
 
-Install the Agent-First Slug skill.
+Install the Agent-First Slug skill
 
-#### `skill-install-every-agent` — Target every agent that supports the scope
+#### `skill-install-all` — Install into every agent that supports the scope
 
 ```
 afslug skill install [--agent all] [--scope <personal|workspace>] [--force]
 ```
 
-#### `skill-install-one-agent` — Target one named agent; only this shape accepts --skills-dir
+#### `skill-install-agent` — Install into one named agent; only this shape accepts --skills-dir
 
 ```
-afslug skill install --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <DIR>] [--force]
+afslug skill install --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>] [--force]
 ```
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `--agent` | Agent to manage |
+| `--agent` | Target agent |
 | `--scope` | Skill scope |
-| `--skills-dir` | Directory that contains skill folders |
-| `--force` | Overwrite or remove an unmanaged Agent-First Slug skill at the target path |
+| `--skills-dir` | Explicit skills directory; only valid with one named agent |
+| `--force` | Overwrite or remove a skill at the target path that afslug did not install |
 
 ### `afslug skill status`
 
-Show whether the Agent-First Slug skill is installed, valid, and up to date.
+Report whether the Agent-First Slug skill is installed, valid, and current
 
-#### `skill-status-every-agent` — Target every agent that supports the scope
+#### `skill-status-all` — Report on every agent that supports the scope
 
 ```
 afslug skill status [--agent all] [--scope <personal|workspace>]
 ```
 
-#### `skill-status-one-agent` — Target one named agent; only this shape accepts --skills-dir
+#### `skill-status-agent` — Report on one named agent; only this shape accepts --skills-dir
 
 ```
-afslug skill status --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <DIR>]
+afslug skill status --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>]
 ```
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `--agent` | Agent to manage |
+| `--agent` | Target agent |
 | `--scope` | Skill scope |
-| `--skills-dir` | Directory that contains skill folders |
+| `--skills-dir` | Explicit skills directory; only valid with one named agent |
 
 ### `afslug skill uninstall`
 
-Remove an afslug-managed Agent-First Slug skill.
+Remove the Agent-First Slug skill that afslug installed
 
-#### `skill-uninstall-every-agent` — Target every agent that supports the scope
+#### `skill-uninstall-all` — Remove from every agent that supports the scope
 
 ```
 afslug skill uninstall [--agent all] [--scope <personal|workspace>] [--force]
 ```
 
-#### `skill-uninstall-one-agent` — Target one named agent; only this shape accepts --skills-dir
+#### `skill-uninstall-agent` — Remove from one named agent; only this shape accepts --skills-dir
 
 ```
-afslug skill uninstall --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <DIR>] [--force]
+afslug skill uninstall --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>] [--force]
 ```
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `--agent` | Agent to manage |
+| `--agent` | Target agent |
 | `--scope` | Skill scope |
-| `--skills-dir` | Directory that contains skill folders |
-| `--force` | Overwrite or remove an unmanaged Agent-First Slug skill at the target path |
+| `--skills-dir` | Explicit skills directory; only valid with one named agent |
+| `--force` | Overwrite or remove a skill at the target path that afslug did not install |
 
 ### `afslug slugify`
 
