@@ -1,9 +1,9 @@
 [package]
 name = "agent-first-slug"
-version = "0.9.3"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Rust slug generation with explicit caller configuration for path and URL path segments."
+description = "Deterministic slug generation and validation for filesystem and URL path segments — explicit rules, no silent guessing, available as a Rust library and the afslug CLI."
 license = "MIT"
 repository = "https://github.com/agentfirstkit/agent-first-slug"
 readme = "README.md"
@@ -28,7 +28,7 @@ default = ["cli"]
 cli = ["dep:agent-first-data", "dep:serde_json"]
 
 [dependencies]
-agent-first-data = { version = "0.39.1", default-features = false, features = ["cli", "skill-admin"], optional = true }
+agent-first-data = { version = "0.41.0", default-features = false, features = ["cli", "skill-admin"], optional = true }
 serde_json = { version = "1", optional = true }
 unicode-general-category = "1.1"
 

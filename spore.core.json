@@ -2,10 +2,10 @@
   "$schema": "https://cmn.dev/schemas/v1/spore-core.json",
   "id": "agent-first-slug",
   "name": "Agent-First Slug",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "domain": "agentfirstkit.com",
   "key": "ed25519.BwbSzqdDYyMN1pPW5snRk3afrJAovHn8aueMvDpfNKVw",
-  "synopsis": "Rust slug generation with explicit caller configuration for path and URL path segments.",
+  "synopsis": "Deterministic slug generation and validation for filesystem and URL path segments — explicit rules, no silent guessing, available as a Rust library and the afslug CLI.",
   "intent": [
     "Provide a reusable slug primitive where callers configure character classes, dots, transliteration, truncation, empty behavior, and validation instead of relying on hard-coded product rules",
     "Keep the library generic: no presets, downstream project names, hidden fallback words, or built-in legacy modes",
@@ -15,9 +15,12 @@
   ],
   "license": "MIT",
   "mutations": [
-    "Build the CLI on agent-first-data 0.39.1",
-    "Run the CLI through CliMain",
-    "Take the skill verbs from afdata"
+    "Report fallback and delimiter errors as typed rules",
+    "Name the first offending character in fallback errors",
+    "Install the skill into the standard folders or one directory",
+    "Document what each validation policy checks",
+    "Pin published slugs with a stability table",
+    "Build the CLI on agent-first-data 0.41.0"
   ],
   "bonds": [],
   "tree": {

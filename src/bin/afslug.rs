@@ -369,16 +369,24 @@ mod tests {
     }
 
     #[test]
-    fn skills_dir_requires_one_named_agent() {
+    fn skills_dir_excludes_scope() {
         let cli = match cli_spec() {
             Ok(cli) => cli,
             Err(error) => panic!("registry must build: {error}"),
         };
-        let error =
-            match cli.resolve_from(["afslug", "skill", "install", "--skills-dir", "/tmp/skills"]) {
-                Err(error) => error,
-                Ok(_) => panic!("--skills-dir without an explicit --agent must be rejected"),
-            };
+        let argv = [
+            "afslug",
+            "skill",
+            "install",
+            "--scope",
+            "personal",
+            "--skills-dir",
+            "/tmp/skills",
+        ];
+        let error = match cli.resolve_from(argv) {
+            Err(error) => error,
+            Ok(_) => panic!("--skills-dir with --scope must be rejected"),
+        };
         assert_eq!(
             error.rule,
             agent_first_data::CliErrorRule::UnregisteredCombination

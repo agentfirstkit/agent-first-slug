@@ -1,5 +1,5 @@
 //! Transliteration, character filtering and bounded scalar truncation.
-use super::validation::{is_combining_mark, keeps, should_preserve_dot};
+use super::validation::{is_combining_mark, keeps, preserves_dot};
 use super::{DotHandlingPolicy, SlugConfig, SlugError, TransliterationPolicy};
 use std::borrow::Cow;
 
@@ -60,12 +60,11 @@ pub(super) fn filter_chars(input: &str, config: &SlugConfig) -> String {
         if kept {
             output.push(ch);
         } else if ch == '.'
-            && (config.dot_handling_policy == DotHandlingPolicy::PreserveAllDots
-                || (previous_kept
-                    && chars
-                        .peek()
-                        .is_some_and(|next| keeps(*next, false, config.allowed_character_set))))
-            && should_preserve_dot(previous, chars.peek().copied(), config.dot_handling_policy)
+            && preserves_dot(
+                previous.filter(|_| previous_kept),
+                chars.peek().copied(),
+                config,
+            )
         {
             output.push('.');
         } else {

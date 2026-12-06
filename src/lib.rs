@@ -95,14 +95,29 @@ pub enum TransliterationPolicy {
     StaticReplacementMap(&'static [(&'static str, &'static str)]),
 }
 
-/// Optional validation applied after slug generation and empty-output handling.
+/// A target surface a single path segment is checked against.
+///
+/// These are surface checks only: they say whether a value can stand as one
+/// segment, not whether a [`SlugConfig`] could have produced it. [`slugify`]
+/// applies one after generation and empty-output handling, and
+/// [`validate_slug`] applies one to a value that already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlugValidationPolicy {
     /// Do not validate the resulting slug.
     None,
-    /// Validate as one local filesystem path segment.
+    /// One local filesystem path segment: not empty, not `.` or `..`, and free
+    /// of `/`, `\`, Unicode whitespace and control characters.
+    ///
+    /// Nothing platform-specific is checked: a value that passes can still be
+    /// refused or altered by a particular filesystem, for example for `:` or a
+    /// trailing `.` on Windows, a reserved device name such as `con`, or a byte
+    /// length over the filesystem's limit.
     LocalPathSegment,
-    /// Validate as one URL path segment before percent-encoding.
+    /// One URL path segment before percent-encoding: everything
+    /// [`Self::LocalPathSegment`] requires, and free of `?`, `#` and raw `%`.
+    ///
+    /// The segment is still raw UTF-8; percent-encode it with a URL library's
+    /// path-segment API before building a URL.
     UrlPathSegment,
 }
 
@@ -119,11 +134,10 @@ pub enum EmptyOutputPolicy {
     ///
     /// The fallback is checked against the configuration that produced the
     /// slug it stands in for — character set, delimiter, dot policy, case and
-    /// `max_slug_chars` — not only against the target surface. Without that,
-    /// an ASCII-only, 80-character configuration could still return an
-    /// arbitrary-length mixed-case Unicode string and call it validated, and a
-    /// caller reading "validated" as "matches my `SlugConfig`" would be wrong
-    /// in exactly the case they reached for a fallback to avoid.
+    /// `max_slug_chars` — as well as the target surface, so every slug this
+    /// configuration returns, generated or not, follows the same
+    /// [`GeneratedSlugRule`]s. A value that breaks one is refused with
+    /// [`SlugError::FallbackViolatesConfig`].
     UseFallbackSlug(String),
     /// Replace the empty slug with a fallback inserted exactly as written.
     ///
@@ -167,29 +181,115 @@ pub enum SlugError {
     ///
     /// Either choose a fallback the configuration could itself have produced,
     /// or say the value is exempt with
-    /// [`EmptyOutputPolicy::UseVerbatimFallbackSlug`]. That remedy is named
-    /// here rather than in the message, because the message is also read by
-    /// callers who reach this crate through something other than its Rust API
-    /// and have no such name to type.
+    /// [`EmptyOutputPolicy::UseVerbatimFallbackSlug`]. The remedy is named here
+    /// and not in the message: the message is shared by every surface, and a
+    /// caller outside the Rust API has no such name to type.
     FallbackViolatesConfig {
-        /// Which rule it broke.
-        reason: &'static str,
+        /// Which rule of the generated grammar it broke.
+        rule: GeneratedSlugRule,
     },
     /// The replacement delimiter is a character this configuration would also
     /// keep from the input, so the two could not be told apart.
     ///
-    /// Choose one the filter removes, such as `-` or `_`. Like the fallback
-    /// above, the remedy lives here and in each surface's own diagnostics
-    /// rather than in the message every surface shares.
+    /// Choose one the filter removes, such as `-` or `_`. As with the fallback
+    /// above, the remedy belongs to each surface, not to the shared message.
     AmbiguousReplacementDelimiter {
         /// The configured delimiter.
         delimiter: char,
         /// Which part of the configuration also claims it.
-        reason: &'static str,
+        conflict: DelimiterConflict,
     },
     /// An [`EmptyOutputPolicy`] fallback is empty, so it would replace an
     /// empty slug with another empty slug.
     EmptyFallbackSlug,
+}
+
+/// A rule every slug [`slugify`] generates under a given [`SlugConfig`]
+/// satisfies, and that a [`EmptyOutputPolicy::UseFallbackSlug`] value is held
+/// to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratedSlugRule {
+    /// It has more Unicode scalar values than `max_slug_chars` allows.
+    LengthLimit,
+    /// It begins or ends with the replacement delimiter.
+    DelimiterAtEdge,
+    /// It has two replacement delimiters in a row.
+    RepeatedDelimiter,
+    /// It contains a character the character set, attachment rule for
+    /// combining marks, or dot policy would have filtered out.
+    FilteredCharacter {
+        /// The first such character.
+        character: char,
+    },
+    /// Lowercasing is enabled and it contains a character lowercasing changes.
+    NotLowercase {
+        /// The first such character.
+        character: char,
+    },
+}
+
+/// The part of a [`SlugConfig`] that also claims its replacement delimiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelimiterConflict {
+    /// The allowed character set keeps it from the input.
+    KeptByCharacterSet,
+    /// The dot handling policy preserves it from the input.
+    PreservedByDotPolicy,
+    /// Lowercasing is enabled and changes it, so it would be the one uncased
+    /// character in an otherwise lowercased slug.
+    ChangedByLowercasing,
+}
+
+/// Name a scalar in a one-line diagnostic. A combining mark would fuse with the
+/// opening backtick, and whitespace or a control character is invisible or
+/// breaks the line, so those are named by code point alone.
+fn write_scalar(f: &mut fmt::Formatter<'_>, character: char) -> fmt::Result {
+    if validation::is_combining_mark(character)
+        || character.is_whitespace()
+        || character.is_control()
+    {
+        write!(f, "U+{:04X}", character as u32)
+    } else {
+        write!(f, "`{character}` (U+{:04X})", character as u32)
+    }
+}
+
+impl fmt::Display for GeneratedSlugRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LengthLimit => write!(f, "it is longer than the maximum slug length"),
+            Self::DelimiterAtEdge => write!(
+                f,
+                "a generated slug never begins or ends with the replacement delimiter"
+            ),
+            Self::RepeatedDelimiter => write!(
+                f,
+                "a generated slug never repeats the replacement delimiter"
+            ),
+            Self::FilteredCharacter { character } => {
+                write!(f, "it contains ")?;
+                write_scalar(f, *character)?;
+                write!(f, ", which this configuration would have filtered out")
+            }
+            Self::NotLowercase { character } => {
+                write!(f, "lowercasing is enabled and ")?;
+                write_scalar(f, *character)?;
+                write!(f, " is not lowercase")
+            }
+        }
+    }
+}
+
+impl fmt::Display for DelimiterConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::KeptByCharacterSet => "the allowed character set keeps it from the input",
+            Self::PreservedByDotPolicy => "the dot handling policy preserves it from the input",
+            Self::ChangedByLowercasing => {
+                "lowercasing changes it, so it would be the only uncased character in the slug"
+            }
+        })
+    }
 }
 
 impl fmt::Display for SlugError {
@@ -213,23 +313,17 @@ impl fmt::Display for SlugError {
                 )
             }
             Self::EmptyFallbackSlug => write!(f, "fallback slug must not be empty"),
-            Self::FallbackViolatesConfig { reason } => write!(
+            Self::FallbackViolatesConfig { rule } => write!(
                 f,
-                "fallback slug does not satisfy this configuration: {reason}"
+                "fallback slug does not satisfy this configuration: {rule}"
             ),
-            Self::AmbiguousReplacementDelimiter { delimiter, reason } => {
-                // A combining mark would fuse with the opening backtick, so it
-                // is named by code point alone.
-                if validation::is_combining_mark(*delimiter) {
-                    write!(f, "replacement delimiter U+{:04X}", *delimiter as u32)?;
-                } else {
-                    write!(
-                        f,
-                        "replacement delimiter `{delimiter}` (U+{:04X})",
-                        *delimiter as u32
-                    )?;
-                }
-                write!(f, " is ambiguous: {reason}")
+            Self::AmbiguousReplacementDelimiter {
+                delimiter,
+                conflict,
+            } => {
+                write!(f, "replacement delimiter ")?;
+                write_scalar(f, *delimiter)?;
+                write!(f, " is ambiguous: {conflict}")
             }
             Self::PathSegmentControlCharacter { character } => {
                 write!(
@@ -271,16 +365,16 @@ impl std::error::Error for SlugError {}
 /// 11. Apply [`EmptyOutputPolicy`] if the slug is empty.
 /// 12. Validate according to [`SlugValidationPolicy`].
 ///
-/// Steps 1 to 3 read only the configuration, so a configuration error is
-/// reported for every input, not only for the input that happens to reach the
-/// rule it breaks. A fallback is otherwise used only when the slug is empty,
-/// and checking it then would let a broken fallback pass every test that never
-/// produced an empty slug.
+/// The checks in steps 1 to 3 read only the configuration, so a configuration
+/// error is reported for every input, not only for the input that happens to
+/// reach the rule it breaks. A fallback is otherwise used only when the slug is
+/// empty, and checking it then would let a broken fallback pass every test that
+/// never produced an empty slug.
 ///
 /// Case mapping runs at step 4, before filtering, so every scalar in the result
-/// is one the character set admits. It used to run after, and a case mapping
-/// that expands — `İ` becomes `i` plus a combining dot — put characters in the
-/// output that the character set would have rejected.
+/// is one the character set admits even when a mapping expands: `İ` lowercases
+/// to `i` plus a combining dot, and that dot is filtered like any other
+/// character the set does not keep.
 ///
 /// See the crate-level documentation (the README) for worked examples of each
 /// target surface: default Unicode slugs, local path segments, URL path
@@ -296,16 +390,10 @@ pub fn slugify(input: &str, config: &SlugConfig) -> Result<SlugResult, SlugError
     validate_replacement_delimiter(config)?;
     validate_fallback(config)?;
     let transliterated = apply_transliteration(input, config.transliteration_policy)?;
-    // Case mapping runs before the filter, not after it.
-    //
-    // Unicode case mapping is not one scalar for one scalar: lowercasing
-    // `U+0130 LATIN CAPITAL LETTER I WITH DOT ABOVE` yields `i` followed by a
-    // combining dot. Lowercasing after the filter therefore put characters into
-    // the slug that no character set here would have let through — so
-    // `allowed_character_set` stopped describing the output alphabet, and a slug
-    // could pass validation while breaking the configuration that generated it.
-    // Filtering afterwards means whatever case mapping produces is judged by the
-    // same rule as everything else.
+    // Case mapping runs before the filter, not after it. Unicode case mapping
+    // is not one scalar for one scalar — `U+0130` lowercases to `i` and a
+    // combining dot — so lowercasing filtered output would put scalars in the
+    // slug the character set never admitted.
     let cased = if config.lowercase_enabled {
         Cow::Owned(transliterated.to_lowercase())
     } else {
@@ -344,7 +432,10 @@ pub fn slugify(input: &str, config: &SlugConfig) -> Result<SlugResult, SlugError
     })
 }
 
-/// Validate `value` according to a standalone validation policy.
+/// Check an existing `value` against one target surface.
+///
+/// Only the surface is checked; see [`SlugValidationPolicy`] for what each
+/// policy covers. [`SlugValidationPolicy::None`] accepts every value.
 pub fn validate_slug(value: &str, policy: SlugValidationPolicy) -> Result<(), SlugError> {
     match policy {
         SlugValidationPolicy::None => Ok(()),
@@ -665,7 +756,7 @@ mod tests {
         assert_eq!(
             slug("abc", &fallback_after_max),
             Err(SlugError::FallbackViolatesConfig {
-                reason: "it is longer than max_slug_chars"
+                rule: GeneratedSlugRule::LengthLimit
             })
         );
         let verbatim_after_max = SlugConfig {
@@ -761,7 +852,7 @@ mod tests {
             ),
             Err(SlugError::AmbiguousReplacementDelimiter {
                 delimiter: 'Ä',
-                reason: "lowercasing changes it, so it would be the only uncased character in the slug",
+                conflict: DelimiterConflict::ChangedByLowercasing,
             })
         );
         // The same delimiter is fine when nothing is being lowercased.
@@ -844,7 +935,7 @@ mod tests {
         assert_eq!(
             slug("!!!", &config),
             Err(SlugError::FallbackViolatesConfig {
-                reason: "a generated slug never repeats the replacement delimiter",
+                rule: GeneratedSlugRule::RepeatedDelimiter,
             })
         );
         config.empty_output_policy = EmptyOutputPolicy::UseVerbatimFallbackSlug("a--b".into());
@@ -910,18 +1001,15 @@ mod tests {
         for (fallback, expected) in [
             (
                 "Ünïcode",
-                "it contains a character this configuration would have filtered out",
+                GeneratedSlugRule::FilteredCharacter { character: 'Ü' },
             ),
-            ("MixedCase", "it is longer than max_slug_chars"),
-            ("waytoolongfallback", "it is longer than max_slug_chars"),
-            (
-                "-leading",
-                "a generated slug never begins or ends with the replacement delimiter",
-            ),
+            ("MixedCase", GeneratedSlugRule::LengthLimit),
+            ("waytoolongfallback", GeneratedSlugRule::LengthLimit),
+            ("-leading", GeneratedSlugRule::DelimiterAtEdge),
         ] {
             assert_eq!(
                 slug("!!!", &ascii_capped(fallback)),
-                Err(SlugError::FallbackViolatesConfig { reason: expected }),
+                Err(SlugError::FallbackViolatesConfig { rule: expected }),
                 "fallback {fallback:?}"
             );
         }
@@ -959,7 +1047,7 @@ mod tests {
             (
                 EmptyOutputPolicy::UseFallbackSlug("Bad".into()),
                 SlugError::FallbackViolatesConfig {
-                    reason: "lowercasing is enabled and it is not lowercase",
+                    rule: GeneratedSlugRule::NotLowercase { character: 'B' },
                 },
             ),
             (
@@ -1188,7 +1276,7 @@ mod tests {
             slugify("a b", &config),
             Err(SlugError::AmbiguousReplacementDelimiter {
                 delimiter: '\u{301}',
-                reason: "the allowed character set keeps it from the input",
+                conflict: DelimiterConflict::KeptByCharacterSet,
             })
         );
     }
@@ -1204,10 +1292,66 @@ mod tests {
             assert_eq!(
                 slug("!!!", &fallback(orphaned)),
                 Err(SlugError::FallbackViolatesConfig {
-                    reason: "it contains a character this configuration would have filtered out",
+                    rule: GeneratedSlugRule::FilteredCharacter {
+                        character: '\u{301}'
+                    },
                 }),
                 "{orphaned:?}"
             );
         }
+    }
+
+    #[test]
+    fn rule_messages_name_no_rust_symbol_and_stay_on_one_line() {
+        for (error, expected) in [
+            (
+                SlugError::FallbackViolatesConfig {
+                    rule: GeneratedSlugRule::LengthLimit,
+                },
+                "fallback slug does not satisfy this configuration: it is longer than the maximum slug length",
+            ),
+            (
+                SlugError::FallbackViolatesConfig {
+                    rule: GeneratedSlugRule::FilteredCharacter {
+                        character: '\u{dc}',
+                    },
+                },
+                "fallback slug does not satisfy this configuration: it contains `\u{dc}` (U+00DC), which this configuration would have filtered out",
+            ),
+            (
+                SlugError::FallbackViolatesConfig {
+                    rule: GeneratedSlugRule::FilteredCharacter { character: '\n' },
+                },
+                "fallback slug does not satisfy this configuration: it contains U+000A, which this configuration would have filtered out",
+            ),
+            (
+                SlugError::FallbackViolatesConfig {
+                    rule: GeneratedSlugRule::NotLowercase { character: 'B' },
+                },
+                "fallback slug does not satisfy this configuration: lowercasing is enabled and `B` (U+0042) is not lowercase",
+            ),
+            (
+                SlugError::AmbiguousReplacementDelimiter {
+                    delimiter: '.',
+                    conflict: DelimiterConflict::PreservedByDotPolicy,
+                },
+                "replacement delimiter `.` (U+002E) is ambiguous: the dot handling policy preserves it from the input",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+        // A fallback with a space reports the space by code point.
+        assert_eq!(
+            slug(
+                "!!!",
+                &SlugConfig {
+                    empty_output_policy: EmptyOutputPolicy::UseFallbackSlug("a b".into()),
+                    ..SlugConfig::default()
+                }
+            ),
+            Err(SlugError::FallbackViolatesConfig {
+                rule: GeneratedSlugRule::FilteredCharacter { character: ' ' },
+            })
+        );
     }
 }

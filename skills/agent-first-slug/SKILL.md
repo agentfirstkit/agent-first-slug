@@ -5,42 +5,51 @@ description: Use agent-first-slug to generate deterministic Unicode slugs, local
 
 # Agent-First Slug
 
-Choose the Rust library for embedded behavior or a static transliteration map.
-Choose `afslug` for a one-off with explicit configuration — it
-exposes every option except a runtime transliteration map.
-Do not invent downstream presets or silently change an existing identifier
-scheme; make compatibility-affecting rules explicit.
+Embed the Rust library when code produces slugs; run `afslug slugify` for a
+one-off with explicit configuration, and `afslug validate` (or
+`validate_slug`) to check a value that already exists. The CLI exposes every
+`SlugConfig` field except transliteration, whose static map only the library
+can hold.
+
+Do not invent presets or silently change an existing identifier scheme; make
+every rule that affects compatibility explicit.
+
+## Decide the target first
+
+- One call makes one path segment. Never pass a whole filesystem path or URL.
+- **Local filesystem path segment** (`LocalPathSegment`, `--validation
+  local-path`): refuses empty, `.`, `..`, `/`, `\`, Unicode whitespace and
+  control characters. Replace dots unless the caller wants them in filenames;
+  choose ASCII-only when the name must survive ASCII-only tools.
+- **URL path segment** (`UrlPathSegment`, `--validation url-path`): the local
+  rules plus `?`, `#` and `%`. Preserve decimal dots if version numbers matter.
+- Both checks are structural. They do not know Windows reserved names (`CON`),
+  `:`, trailing dots some filesystems strip, or byte limits. A generated slug
+  stays portable because of its character set, delimiter and dot policy.
+- The slug is raw UTF-8 and never percent-encoded. URL validation only refuses
+  characters that end or split a segment or start an escape; everything else,
+  non-ASCII included, still goes through a URL library's path-segment encoder.
+  Never concatenate a slug into a URL by hand.
 
 ## Library workflow
-
-Install the lightweight Rust library without the CLI dependencies:
 
 ```bash
 cargo add agent-first-slug --no-default-features
 ```
 
-Use the default Unicode rules only when they match the target contract:
+`SlugConfig::default()` keeps Unicode letters and numbers, lowercases, replaces
+every other run (dots included) with `-`, validates nothing, and keeps an empty
+slug. Use it only when that matches the target:
 
 ```rust
 use agent_first_slug::{slugify, SlugConfig};
 
-let result = slugify("Hello, 世界!", &SlugConfig::default())?;
-assert_eq!(result.slug, "hello-世界");
+assert_eq!(slugify("Hello, 世界!", &SlugConfig::default())?.slug, "hello-世界");
+assert_eq!(slugify("!!!", &SlugConfig::default())?.slug, "");
 # Ok::<(), agent_first_slug::SlugError>(())
 ```
 
-For a local path or URL path segment, construct every `SlugConfig` field at the
-call site. Select the character set, dot policy, truncation, empty-output
-policy, and validation policy deliberately. Transliteration is a caller-owned
-static replacement map; the library does not guess a language or legacy mode.
-For text in a script that writes vowels, viramas, or tones as combining marks
-(Thai, Lao, Devanagari, Tamil, ...), choose `UnicodeLettersMarksAndDecimalDigits`
-(`--charset unicode-letters-marks-digits`). The other sets split those words:
-`UnicodeLettersAndDecimalDigits` drops every mark, and the default
-`UnicodeAlphanumericCharacters` keeps most vowel signs but not viramas or tone
-marks.
-Patterns must be nonempty and unique; even identical repeated entries are
-configuration errors. Unique overlapping patterns use the longest match.
+For anything stored or routed, write every field at the call site:
 
 ```rust
 use agent_first_slug::{
@@ -58,110 +67,130 @@ let config = SlugConfig {
     validation_policy: SlugValidationPolicy::UrlPathSegment,
     empty_output_policy: EmptyOutputPolicy::UseFallbackSlug("item".into()),
 };
-let slug = slugify("Ubuntu 16.04", &config)?.slug;
-assert_eq!(slug, "ubuntu-16.04");
+assert_eq!(slugify("Ubuntu 16.04", &config)?.slug, "ubuntu-16.04");
+assert_eq!(slugify("!!!", &config)?.slug, "item");
 # Ok::<(), agent_first_slug::SlugError>(())
 ```
 
-- Slugify one segment at a time; never pass a full filesystem path or URL.
-- Treat the returned URL segment as raw UTF-8. Percent-encode it with a URL
-  library's path-segment API before constructing the final URL.
-- The `replacement_delimiter` must be a character the configuration filters
-  out. One the character set keeps, or that a dot policy preserves, or that
-  lowercasing changes, is refused before any input is read — it would otherwise
-  be indistinguishable from a character the caller typed, and two different
-  inputs could collapse to the same slug.
-- A fallback is inserted as written, not run through the pipeline, but
-  `UseFallbackSlug` requires it to satisfy the same character set, delimiter,
-  dot, case and length rules. Use `UseVerbatimFallbackSlug` (`--fallback-verbatim`)
-  only for a value that must match something already stored; it checks the
-  target surface and nothing else. Both are checked before any input is read,
-  so a broken or empty fallback fails on every call — a passing call means the
-  fallback is valid, not that it was never reached.
-- **A slug is not an identifier.** It carries no uniqueness, no authorization
-  and no atomic creation guarantee: different inputs legitimately produce the
-  same slug, and the default configuration can produce an empty one. When
-  uniqueness matters, allocate an authoritative ID and treat the slug as a
-  human-readable suffix; resolve collisions where the thing is created, not
-  here.
-- **Normalization is the caller's, and it is part of a stable-ID contract.**
-  Nothing here normalizes: canonically equivalent inputs — a precomposed `é`
-  against `e` plus a combining acute — produce different slugs, whether the
-  set filters the mark (a split word) or keeps it (different scalars). Normalize before calling if
-  stability across input methods matters, and record which form and which
-  Unicode version the stored slugs were generated under.
-- Changing delimiter, case, transliteration, dots, character set, or truncation
-  can change stable identifiers. Report migration impact before changing stored
-  or public slugs.
+- **Character set.** For scripts that write vowels, viramas or tones as
+  combining marks (Thai, Lao, Devanagari, Tamil, ...) choose
+  `UnicodeLettersMarksAndDecimalDigits`: `नमस्ते ไม่ใช่` stays
+  `नमस्ते-ไม่ใช่`. `UnicodeLettersAndDecimalDigits` drops every mark, and the
+  default `UnicodeAlphanumericCharacters` keeps most vowel signs but splits at
+  viramas and tone marks (`नमस-ते-ไม-ใช`).
+- **Dots.** `PreserveDotsBetweenDecimalDigits` keeps a dot only between two
+  digits the character set keeps (`T.U.S.F.G.E.3.0.8` → `t-u-s-f-g-e-3.0.8`).
+  `PreserveAllDots` can leave a trailing dot.
+- **Truncation.** `max_slug_chars` counts Unicode scalars, never splits a
+  character from its combining marks, and strips a delimiter or decimal dot the
+  cut exposes. Filesystem and URL limits usually count bytes; size the cap for
+  that unit.
+- **Delimiter.** It must be a character the configuration filters out. One the
+  character set keeps, a dot a dot policy preserves, or a character lowercasing
+  changes is refused before any input is read, because two different inputs
+  could otherwise collapse into one slug.
+- **Fallback.** `UseFallbackSlug` must be a value this configuration could have
+  produced (character set, delimiter, dots, case, length).
+  `UseVerbatimFallbackSlug` is only for a value that must match something
+  already stored; it checks the target surface and nothing else. Both are
+  checked before any input is read, so a broken or empty fallback fails on
+  every call.
+- **Transliteration** is a caller-owned static map applied before lowercasing;
+  the longest pattern wins, and empty or repeated patterns (even with the same
+  replacement) are refused for every input. The library never guesses a
+  language or legacy mode.
 
 ## CLI workflow
 
-Install the standalone command with its default `cli` feature:
-
 ```bash
-cargo install agent-first-slug
+cargo install agent-first-slug   # or: brew install agentfirstkit/tap/afslug
 ```
 
-Run `afslug slugify <INPUT>` to generate a slug or `afslug validate <VALUE>` to
-check an existing value, and parse the terminal AFDATA event together with the
-exit status:
+Each flag sets one `SlugConfig` field; an omitted flag means the default
+(`--delimiter -`, lowercase, no cap, `--charset unicode-alphanumeric`,
+`--dots replace`, `--validation none`, keep an empty slug). Pass every flag the
+target contract needs rather than post-processing the slug.
 
 ```bash
 afslug slugify "Hello, 世界!"
 # {"kind":"result","result":{"changed_from_input":true,"code":"slugify","slug":"hello-世界"},"trace":{}}
 
-afslug slugify "Hello, World!" --output plain
-# kind=result result.changed_from_input=true result.code=slugify result.slug=hello-world trace={}
+afslug slugify "Ubuntu 16.04" --charset unicode-letters-digits --dots preserve-between-digits --validation url-path
+# {"kind":"result","result":{"changed_from_input":true,"code":"slugify","slug":"ubuntu-16.04"},"trace":{}}
 
-afslug validate "my-slug" --policy url-path
+afslug slugify "!!!" --validation local-path --fallback untitled --output plain
+# kind=result result.changed_from_input=true result.code=slugify result.slug=untitled trace={}
 ```
 
-`--output` accepts `json`, `yaml`, or `plain`. Bare `--version` and explicit
-JSON/YAML/plain version requests are structured AFDATA results. Slug failures
-are AFDATA error events whose `error.code` names the rule that failed
-(`path_segment_separator`, `fallback_violates_config`,
-`ambiguous_replacement_delimiter`, …). A configuration the flags spelled out
-wrongly exits 2, like any other invalid argument value; a value that fails
-validation exits 1. Under the default
-`--output-to split` they go to stderr; select `--output-to stdout` for one
-ordered event stream — but note that an invocation rejected *before* it runs
-cannot honor that request, because the routing flag is part of the argv being
-rejected, so those always report on stderr.
+For input beginning with `-`, put all options before `--` and supply the input
+after it, as in `afslug slugify --output plain -- "-x"`. A cap of
+`--max-chars 0` forces the empty-output policy. A nonempty strict fallback
+cannot fit that cap, while a verbatim fallback still follows the selected
+target-surface policy.
 
-`afslug` is compiled from a closed registry: an invocation runs only when it
-matches exactly one registered shape, and there are no short flags. Discovery is
-one round trip — `afslug --help` routes to the commands, and `afslug <command>
---help` returns every legal shape of that command, each complete with its
-optional arguments and closed value sets. There is no second level to ask for
-and no recursive mode. `--output plain` renders the same catalog for humans;
-`afslug --docs` renders the whole registry as Markdown, for reading rather than
-for calling.
+`--fallback` and `--fallback-verbatim` are separate shapes; passing both is
+`cli_unregistered_combination`. Discovery is one call: `afslug slugify --help`
+lists every shape with its closed value sets and defaults.
 
-Rejections name their own classification in `error.code` — `cli_unknown_command`,
-`cli_unknown_argument`, `cli_unregistered_combination`, and siblings — so branch
-on the code rather than parsing the message. `cli_unregistered_combination` means
-the arguments were individually known but not a registered mix: read the shapes
-in `--help` rather than dropping arguments at random.
+Branch on the exit status and `error.code`, never on the message:
 
-`slugify` sets the `SlugConfig` surface through flags (`afslug slugify --help`
-enumerates them); pass every flag the target contract needs rather than
-post-processing the slug to simulate a different policy. Transliteration is the
-one policy the CLI cannot express — its static replacement map only exists in
-the library — so reach for the crate when you need it.
+- Exit 1: the slug or value failed its surface — `empty_path_segment`,
+  `path_segment_separator`, `path_segment_whitespace`,
+  `path_segment_control_character`, `path_segment_dot_value`,
+  `url_path_segment_reserved_character`.
+- Exit 2: the call is wrong and retrying it unchanged cannot help — a refused
+  configuration (`ambiguous_replacement_delimiter`, `fallback_violates_config`,
+  `empty_fallback_slug`) or a `cli_*` argument rejection. Read the `hint`.
+- Errors go to stderr under the default `--output-to split`;
+  `--output-to stdout` gives one ordered stream, except that a `cli_*`
+  rejection is decided before the routing flag is read and stays on stderr.
 
-`skill install`/`uninstall`/`status` come in two shapes: the default fans out
-across every agent that supports the scope, and `--agent <name>` targets one.
-`--skills-dir` names a single directory, so it belongs only to the second.
+## Validate an existing value
+
+```rust
+use agent_first_slug::{validate_slug, SlugError, SlugValidationPolicy};
+
+assert_eq!(validate_slug("a?b", SlugValidationPolicy::LocalPathSegment), Ok(()));
+assert_eq!(
+    validate_slug("a?b", SlugValidationPolicy::UrlPathSegment),
+    Err(SlugError::UrlPathSegmentReservedCharacter { character: '?' })
+);
+```
+
+```bash
+afslug validate "a?b" --policy url-path
+# {"error":{"code":"url_path_segment_reserved_character","message":"URL path segment must not contain reserved character `?`","retryable":false},"kind":"error","trace":{}}
+```
+
+`--policy` defaults to `local-path`, so pass `--policy url-path` for a route.
+A valid value is a result with `valid: true`; an invalid one is an exit-1 error
+event, never a `valid: false` result. Validation checks the surface only, not
+whether a configuration could have produced the value.
+
+## Stable identifiers
+
+- **A slug is not an identifier.** It carries no uniqueness, authorization or
+  atomic-creation guarantee: different inputs legitimately produce the same
+  slug, and the default configuration can produce an empty one. When
+  uniqueness matters, allocate an authoritative ID and treat the slug as a
+  readable suffix; resolve collisions where the thing is created.
+- **Normalization is the caller's.** Nothing here normalizes, so a precomposed
+  `é` and `e` plus a combining accent give different slugs. Normalize before
+  calling if stability across input methods matters, and record which form and
+  Unicode version stored slugs were generated under.
+- Changing delimiter, case, transliteration, dots, character set or truncation
+  changes stable identifiers, and so can an upgrade. Report migration impact
+  before changing stored or public slugs, and diff the old and new output over
+  the stored corpus.
 
 ## Verification
 
-- Test unchanged input, punctuation-only input, Unicode, dots, empty output,
-  truncation boundaries, fallbacks, and every selected validation policy.
+- Test unchanged input, punctuation-only input, Unicode with combining marks,
+  dots, empty output, truncation boundaries, fallbacks, and every selected
+  validation policy.
 - For stable identifiers, add golden tests before refactoring a config.
 - For CLI changes, verify JSON/YAML/plain success, per-command help, structured
-  errors, and bare structured version output through the repository test script.
-- A new argument combination is a registered shape, not a runtime check: add it
-  to the registry so `--help` advertises it and the parser enforces it.
+  errors and exit codes through the repository test script.
 
 ## Reporting Problems
 

@@ -319,6 +319,18 @@ fn a_remedy_offered_here_is_one_a_command_line_can_type() {
             "--delimiter",
         ),
         (
+            vec![
+                "slugify",
+                "!!!",
+                "--max-chars",
+                "4",
+                "--fallback",
+                "untitled",
+            ],
+            "fallback_violates_config",
+            "--fallback-verbatim",
+        ),
+        (
             vec!["slugify", "hello", "--fallback", ""],
             "empty_fallback_slug",
             "omit the fallback",
@@ -335,16 +347,19 @@ fn a_remedy_offered_here_is_one_a_command_line_can_type() {
             "{args:?}: hint must name the flag to reach for, got {hint:?}"
         );
 
-        // A capital immediately after a lowercase letter is how a Rust
-        // identifier reads in prose and how nothing else does: English puts a
-        // space or a mark before a capital. No message that reaches a command
-        // line should contain one.
+        // A capital immediately after a lowercase letter, or an underscore
+        // between two, is how a Rust identifier reads in prose and how nothing
+        // else does: English puts a space or a mark there. No message that
+        // reaches a command line should contain one; `max_slug_chars` once did,
+        // where the flag is `--max-chars`.
         let message = error["message"].as_str().expect("a message");
-        let identifier = message
-            .chars()
-            .collect::<Vec<_>>()
+        let scalars = message.chars().collect::<Vec<_>>();
+        let identifier = scalars
             .windows(2)
-            .any(|run| run[0].is_ascii_lowercase() && run[1].is_ascii_uppercase());
+            .any(|run| run[0].is_ascii_lowercase() && run[1].is_ascii_uppercase())
+            || scalars.windows(3).any(|run| {
+                run[0].is_ascii_lowercase() && run[1] == '_' && run[2].is_ascii_lowercase()
+            });
         assert!(
             !identifier,
             "{args:?}: message reads like a Rust identifier, got {message:?}"
@@ -566,25 +581,16 @@ fn sibling_shapes_each_say_how_they_differ() {
             .unwrap_or_else(|| panic!("missing shape {id}: {help}"))
             .clone()
     };
-    let every = by_id("skill-install-all");
-    let one = by_id("skill-install-agent");
-    assert_ne!(every["about"], one["about"]);
-    // --skills-dir names a single directory, so it belongs only to the shape
-    // that targets a single agent.
-    assert!(
-        !every["usage"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("--skills-dir"),
-        "{every}"
-    );
-    assert!(
-        one["usage"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("[--skills-dir <PATH>]"),
-        "{one}"
-    );
+    let standard = by_id("skill-install-standard");
+    let directory = by_id("skill-install-directory");
+    assert_ne!(standard["about"], directory["about"]);
+    let standard_usage = standard["usage"].as_str().expect("standard usage");
+    let directory_usage = directory["usage"].as_str().expect("directory usage");
+    assert!(standard_usage.contains("[--scope <personal|workspace>]"));
+    assert!(!standard_usage.contains("--skills-dir"));
+    assert!(directory_usage.contains("--skills-dir <PATH>"));
+    assert!(!directory_usage.contains("[--skills-dir"));
+    assert!(!directory_usage.contains("--scope"));
 }
 
 #[test]
@@ -664,14 +670,7 @@ fn skill_install_bundles_skill_and_agent_asset() {
     let dir = std::env::temp_dir().join(format!("afslug_skill_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let dir_str = dir.to_str().expect("temp path is utf-8");
-    let target = [
-        "--agent",
-        "claude-code",
-        "--scope",
-        "personal",
-        "--skills-dir",
-        dir_str,
-    ];
+    let target = ["--skills-dir", dir_str];
 
     let mut install = vec!["skill", "install"];
     install.extend_from_slice(&target);

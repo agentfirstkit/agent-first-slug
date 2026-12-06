@@ -1,5 +1,8 @@
 //! Shared character, fallback and path policies for generated and supplied slugs.
-use super::{AllowedCharacterSet, DotHandlingPolicy, EmptyOutputPolicy, SlugConfig, SlugError};
+use super::{
+    AllowedCharacterSet, DelimiterConflict, DotHandlingPolicy, EmptyOutputPolicy,
+    GeneratedSlugRule, SlugConfig, SlugError,
+};
 use std::collections::BTreeSet;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
@@ -14,57 +17,52 @@ pub(super) fn validate_fallback(config: &SlugConfig) -> Result<(), SlugError> {
         return Err(SlugError::EmptyFallbackSlug);
     }
     if generated {
-        validate_generated_grammar(fallback, config)?;
+        validate_generated_grammar(fallback, config)
+            .map_err(|rule| SlugError::FallbackViolatesConfig { rule })?;
     }
     super::validate_slug(fallback, config.validation_policy)
 }
 
-/// Hold a fallback to the grammar the pipeline would have produced.
+/// Hold a value to the grammar the pipeline would have produced.
+///
+/// This reads `value` the way [`super::pipeline::filter_chars`] writes its
+/// output, through the same [`keeps`] and [`preserves_dot`], so the two cannot
+/// drift apart without the generated-grammar test noticing.
 pub(super) fn validate_generated_grammar(
     value: &str,
     config: &SlugConfig,
-) -> Result<(), SlugError> {
+) -> Result<(), GeneratedSlugRule> {
     if let Some(max_slug_chars) = config.max_slug_chars
         && value.chars().count() > max_slug_chars
     {
-        return Err(SlugError::FallbackViolatesConfig {
-            reason: "it is longer than max_slug_chars",
-        });
+        return Err(GeneratedSlugRule::LengthLimit);
     }
     if value.starts_with(config.replacement_delimiter)
         || value.ends_with(config.replacement_delimiter)
     {
-        return Err(SlugError::FallbackViolatesConfig {
-            reason: "a generated slug never begins or ends with the replacement delimiter",
-        });
+        return Err(GeneratedSlugRule::DelimiterAtEdge);
     }
     let mut previous: Option<char> = None;
     let mut previous_kept = false;
     let mut chars = value.chars().peekable();
     while let Some(scalar) = chars.next() {
         if scalar == config.replacement_delimiter && previous == Some(scalar) {
-            return Err(SlugError::FallbackViolatesConfig {
-                reason: "a generated slug never repeats the replacement delimiter",
-            });
+            return Err(GeneratedSlugRule::RepeatedDelimiter);
         }
         let kept = keeps(scalar, previous_kept, config.allowed_character_set);
         let ok = kept
             || scalar == config.replacement_delimiter
             || (scalar == '.'
-                && should_preserve_dot(
-                    previous,
+                && preserves_dot(
+                    previous.filter(|_| previous_kept),
                     chars.peek().copied(),
-                    config.dot_handling_policy,
+                    config,
                 ));
         if !ok {
-            return Err(SlugError::FallbackViolatesConfig {
-                reason: "it contains a character this configuration would have filtered out",
-            });
+            return Err(GeneratedSlugRule::FilteredCharacter { character: scalar });
         }
         if config.lowercase_enabled && scalar.to_lowercase().next() != Some(scalar) {
-            return Err(SlugError::FallbackViolatesConfig {
-                reason: "lowercasing is enabled and it is not lowercase",
-            });
+            return Err(GeneratedSlugRule::NotLowercase { character: scalar });
         }
         previous = Some(scalar);
         previous_kept = kept;
@@ -77,46 +75,57 @@ pub(super) fn validate_generated_grammar(
 /// The delimiter plays three parts at once: a character a caller may type, the
 /// marker for a run of filtered characters, and the sentinel trimmed off both
 /// ends. Those only stay distinct while the delimiter is one the filter would
-/// never keep. With `a` as the delimiter, `alpha beta` and `lpha beta` both
-/// come out `lphabet` — the boundary is not inserted because the output already
-/// ends in `a`, and the trim then eats real letters off real words. Two
-/// different inputs, one slug, and characters the caller wrote silently gone.
-///
-/// So the invariant is checked before any input is read, rather than left to a
-/// path validation that happens to catch some cases later.
+/// never keep. With `a` as the delimiter, `alpha beta` and `lpha beta` would
+/// both come out `lphabet` — the boundary is not inserted because the output
+/// already ends in `a`, and the trim then eats real letters off real words.
+/// Two different inputs, one slug, and characters the caller wrote silently
+/// gone. So the invariant is checked before any input is read.
 pub(super) fn validate_replacement_delimiter(config: &SlugConfig) -> Result<(), SlugError> {
     let delimiter = config.replacement_delimiter;
-    let reason = if keeps(delimiter, true, config.allowed_character_set) {
-        Some("the allowed character set keeps it from the input")
+    let conflict = if keeps(delimiter, true, config.allowed_character_set) {
+        Some(DelimiterConflict::KeptByCharacterSet)
     } else if delimiter == '.' && config.dot_handling_policy != DotHandlingPolicy::ReplaceAllDots {
-        Some("the dot handling policy preserves it from the input")
+        Some(DelimiterConflict::PreservedByDotPolicy)
     } else if config.lowercase_enabled && delimiter.to_lowercase().next() != Some(delimiter) {
-        // Lowercasing now runs before the delimiter is inserted, so an
-        // uppercase delimiter would be the one uppercase character in an
-        // otherwise lowercased slug.
-        Some("lowercasing changes it, so it would be the only uncased character in the slug")
+        // Lowercasing runs before the delimiter is inserted, so an uppercase
+        // delimiter would be the one uppercase character in an otherwise
+        // lowercased slug.
+        Some(DelimiterConflict::ChangedByLowercasing)
     } else {
         None
     };
-    match reason {
-        Some(reason) => Err(SlugError::AmbiguousReplacementDelimiter { delimiter, reason }),
+    match conflict {
+        Some(conflict) => Err(SlugError::AmbiguousReplacementDelimiter {
+            delimiter,
+            conflict,
+        }),
         None => Ok(()),
     }
 }
 
-pub(super) fn should_preserve_dot(
-    previous: Option<char>,
+/// Whether a `.` survives filtering.
+///
+/// `kept_previous` is the character before the dot when the character set kept
+/// it, and `None` otherwise. Under
+/// [`DotHandlingPolicy::PreserveDotsBetweenDecimalDigits`] both neighbours must
+/// be decimal digits the character set keeps: a digit the filter removes is
+/// not there to be between. The next character is judged as standing alone,
+/// which a decimal digit always does.
+pub(super) fn preserves_dot(
+    kept_previous: Option<char>,
     next: Option<char>,
-    policy: DotHandlingPolicy,
+    config: &SlugConfig,
 ) -> bool {
-    match policy {
+    match config.dot_handling_policy {
         DotHandlingPolicy::ReplaceAllDots => false,
         DotHandlingPolicy::PreserveAllDots => true,
         DotHandlingPolicy::PreserveDotsBetweenDecimalDigits => {
             matches!(
-                (previous, next),
+                (kept_previous, next),
                 (Some(previous), Some(next))
-                    if is_unicode_decimal_digit(previous) && is_unicode_decimal_digit(next)
+                    if is_unicode_decimal_digit(previous)
+                        && is_unicode_decimal_digit(next)
+                        && keeps(next, false, config.allowed_character_set)
             )
         }
     }

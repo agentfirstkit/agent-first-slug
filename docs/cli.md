@@ -35,74 +35,77 @@ A **shape** is one legal set of arguments that may appear together, under a stab
 
 Install the Agent-First Slug skill
 
-#### `skill-install-all` — Install into every agent that supports the scope
+#### `skill-install-standard` — Install into the standard skill folders
 
 ```
-afslug skill install [--agent all] [--scope <personal|workspace>] [--force]
+afslug skill install [--scope <personal|workspace>] [--force]
 ```
 
-#### `skill-install-agent` — Install into one named agent; only this shape accepts --skills-dir
+If omitted, `--scope` = `personal`.
+
+#### `skill-install-directory` — Install into one skills directory
 
 ```
-afslug skill install --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>] [--force]
+afslug skill install --skills-dir <PATH> [--force]
 ```
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `--agent` | Target agent |
-| `--scope` | Skill scope |
-| `--skills-dir` | Explicit skills directory; only valid with one named agent |
+| `--scope` | Standard folders under the home directory (personal) or the current directory (workspace) |
+| `--skills-dir` | One skills directory to use instead of the standard folders |
 | `--force` | Overwrite or remove a skill at the target path that afslug did not install |
 
 ### `afslug skill status`
 
 Report whether the Agent-First Slug skill is installed, valid, and current
 
-#### `skill-status-all` — Report on every agent that supports the scope
+#### `skill-status-standard` — Report on the standard skill folders
 
 ```
-afslug skill status [--agent all] [--scope <personal|workspace>]
+afslug skill status [--scope <personal|workspace>]
 ```
 
-#### `skill-status-agent` — Report on one named agent; only this shape accepts --skills-dir
+If omitted, `--scope` = `personal`.
+
+#### `skill-status-directory` — Report on one skills directory
 
 ```
-afslug skill status --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>]
+afslug skill status --skills-dir <PATH>
 ```
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `--agent` | Target agent |
-| `--scope` | Skill scope |
-| `--skills-dir` | Explicit skills directory; only valid with one named agent |
+| `--scope` | Standard folders under the home directory (personal) or the current directory (workspace) |
+| `--skills-dir` | One skills directory to use instead of the standard folders |
 
 ### `afslug skill uninstall`
 
 Remove the Agent-First Slug skill that afslug installed
 
-#### `skill-uninstall-all` — Remove from every agent that supports the scope
+#### `skill-uninstall-standard` — Remove from the standard skill folders
 
 ```
-afslug skill uninstall [--agent all] [--scope <personal|workspace>] [--force]
+afslug skill uninstall [--scope <personal|workspace>] [--force]
 ```
 
-#### `skill-uninstall-agent` — Remove from one named agent; only this shape accepts --skills-dir
+If omitted, `--scope` = `personal`.
+
+#### `skill-uninstall-directory` — Remove from one skills directory
 
 ```
-afslug skill uninstall --agent <codex|claude-code|opencode|hermes> [--scope <personal|workspace>] [--skills-dir <PATH>] [--force]
+afslug skill uninstall --skills-dir <PATH> [--force]
 ```
 
 Arguments across every shape above:
 
 | Argument | Meaning |
 |---|---|
-| `--agent` | Target agent |
-| `--scope` | Skill scope |
-| `--skills-dir` | Explicit skills directory; only valid with one named agent |
+| `--scope` | Standard folders under the home directory (personal) or the current directory (workspace) |
+| `--skills-dir` | One skills directory to use instead of the standard folders |
 | `--force` | Overwrite or remove a skill at the target path that afslug did not install |
 
 ### `afslug slugify`
@@ -127,6 +130,10 @@ afslug slugify <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [-
 afslug slugify <TEXT> [--delimiter <CHAR>] [--no-lowercase] [--max-chars <N>] [--charset <unicode-alphanumeric|ascii-alphanumeric|unicode-letters-digits|unicode-letters-marks-digits>] [--dots <replace|preserve|preserve-between-digits>] [--validation <none|local-path|url-path>] --fallback-verbatim <SLUG>
 ```
 
+#### Shared defaults
+
+If omitted, `--charset` = `unicode-alphanumeric`, `--delimiter` = `-`, `--dots` = `replace`, `--validation` = `none`.
+
 Arguments across every shape above:
 
 | Argument | Meaning |
@@ -148,6 +155,8 @@ Validate an existing value as a path segment.
 ```
 afslug validate <VALUE> [--policy <local-path|url-path>]
 ```
+
+If omitted, `--policy` = `local-path`.
 
 | Argument | Meaning |
 |---|---|
