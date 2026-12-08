@@ -1,4 +1,28 @@
-# Agent-First Slug
+# Agent-First Slug — RETIRED
+
+> **⚠️ This project is retired and this repository is archived (read-only).**
+>
+> `agent-first-slug` is no longer maintained. No further releases will be made, and the
+> crates.io releases are yanked. Slug generation and validation now live in
+> [Agent-First Data](https://github.com/agentfirstkit/agent-first-data) 0.42 and later:
+> the `slug` feature for Rust, `afdata slug` on the command line.
+
+## Moving to Agent-First Data
+
+| Before | After |
+|---|---|
+| crate `agent-first-slug` | `agent-first-data`, feature `slug` |
+| `SlugConfig::default()` (no validation, empty result is an empty string) | write the same rules field by field; `default()` is now the portable `_slug` configuration, where an empty result is `EmptyPathSegment` |
+| `SlugResult.slug: String` | `GeneratedSlug`, read with `.as_str()` or `.into_string()` |
+| — | new fields `max_slug_bytes` and `normalization`; new values `AllowedCharacterSet::Portable` and `SlugValidationPolicy::Portable` |
+| `afslug slugify` | `afdata slug generate` |
+| `result.slug` | `result.value_slug` for a `_slug` target, `result.value` for other targets |
+| `result.code` of `slugify` / `validate` | `slug_generate` / `slug_validate` |
+| `afslug validate`, default `--policy local-path`, echoes `value` | `afdata slug validate`, default `--policy portable`, does not echo the value |
+| the `agent-first-slug` skill | the `agent-first-data` skill |
+
+---
+
 
 Deterministic slug generation and validation for filesystem and URL path segments — explicit rules, no silent guessing, available as a Rust library and the `afslug` CLI.
 

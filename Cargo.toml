@@ -1,9 +1,9 @@
 [package]
 name = "agent-first-slug"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 rust-version = "1.100"
-description = "Deterministic slug generation and validation for filesystem and URL path segments — explicit rules, no silent guessing, available as a Rust library and the afslug CLI."
+description = "DEPRECATED — agent-first-slug is retired. Use the slug feature of agent-first-data."
 license = "MIT"
 repository = "https://github.com/agentfirstkit/agent-first-slug"
 readme = "README.md"
